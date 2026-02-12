@@ -2,12 +2,30 @@ from mcp.server.fastmcp import FastMCP
 import chromadb
 from sentence_transformers import SentenceTransformer
 import argparse
+import sys
+import os
 
 mcp = FastMCP("Godot RAG Server")
 
-client: chromadb.PersistentClient
-collection: chromadb.Collection
-model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+# 延迟加载 - 只在真正需要时才初始化
+client: chromadb.PersistentClient = None
+collection: chromadb.Collection = None
+model = None
+
+def ensure_initialized():
+    """确保ChromaDB和模型已初始化"""
+    global client, collection, model
+    
+    if client is None:
+        chromadb_path = os.environ.get('CHROMADB_PATH')
+        collection_name = os.environ.get('COLLECTION_NAME')
+        
+        if not chromadb_path or not collection_name:
+            raise ValueError("CHROMADB_PATH and COLLECTION_NAME environment variables are required")
+        
+        client = chromadb.PersistentClient(path=chromadb_path)
+        collection = client.get_collection(collection_name)
+        model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 @mcp.tool()
 def get_godot_context(query: str) -> list:
@@ -26,6 +44,7 @@ def get_godot_context(query: str) -> list:
         list of relevant Godot documentation/references snippets
     """
     try:
+        ensure_initialized()
         results = collection.query(
             query_embeddings=model.encode([query]).astype(float).tolist(), n_results=20)
         
@@ -37,16 +56,38 @@ def get_godot_context(query: str) -> list:
         return {"error": f"Failed to query ChromaDB: {str(e)}"}
     
 
-if __name__ == "__main__":
+def main():
+    """Main entry point for the MCP server."""
     parser = argparse.ArgumentParser(description='Start the Godot RAG MCP Server')
-    parser.add_argument('--chromadb-path', '-d', type=str, required=True,
-                        help='Path to the ChromaDB database')
-    parser.add_argument('--collection-name', '-c', type=str, required=True,
-                        help='Name of the ChromaDB collection to query')
+    parser.add_argument('--chromadb-path', '-d', type=str,
+                        help='Path to the ChromaDB database (can be set via CHROMADB_PATH env var)')
+    parser.add_argument('--collection-name', '-c', type=str,
+                        help='Name of the ChromaDB collection to query (can be set via COLLECTION_NAME env var)')
     
     args = parser.parse_args()
     
-    client = chromadb.PersistentClient(path=args.chromadb_path)
-    collection = client.get_collection(args.collection_name)
+    # Get chromadb path from args or environment variable
+    chromadb_path = args.chromadb_path or os.environ.get('CHROMADB_PATH')
+    collection_name = args.collection_name or os.environ.get('COLLECTION_NAME')
     
+    # Check for required parameters
+    if not chromadb_path:
+        print("Error: ChromaDB path is required. Provide via --chromadb-path or CHROMADB_PATH env var", file=sys.stderr)
+        return 1
+    
+    if not collection_name:
+        print("Error: Collection name is required. Provide via --collection-name or COLLECTION_NAME env var", file=sys.stderr)
+        return 1
+    
+    # Store in environment for later use
+    os.environ['CHROMADB_PATH'] = chromadb_path
+    os.environ['COLLECTION_NAME'] = collection_name
+    
+    # Start MCP server (don't initialize ChromaDB yet)
     mcp.run(transport="stdio")
+    
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
